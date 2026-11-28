@@ -97,7 +97,6 @@ def test_stop_rejected_when_sidecar_unclosed_and_full_rollback(client):
 # ---------------------------------------------------------------- 场景 2
 def test_post_stop_attach_is_hard_rejected(client):
     """「停后放行残留」不被接受：已停止主舱不得挂 sidecar。"""
-    web_id = _pods(client)["web-a"]["id"]
     # web-a 初始即已停止。
     p = _pods(client)["web-a"]
     assert p["run_state"] == "已停止"
@@ -207,3 +206,137 @@ def test_successful_start_is_not_counted_as_stop_success(client):
     assert align["run_state"] == "运行中"
     assert align["残留格"] == "无残留"
     assert align["停主舱成功"] is False
+
+
+# ---------------------------------------------------------------- 假灯层拔除后的四源可核契约
+def test_stop_receipt_is_verifiable_across_all_four_sources(client):
+    """复现①：停绿伴随仍挂 / 审计断序——停舱后回执、主舱停态、伴随旁读、
+    残留水位、对读屏、审计事件必须是同一事实，且回执不含任何表面涂色字段。"""
+    web_id = _pods(client)["web-a"]["id"]
+    client.post("/api/启停单", json={"pod_id": web_id, "action": "启动"})
+    p = _pods(client)["web-a"]
+    client.post(f"/api/舱体/{p['id']}/sidecar",
+                json={"sidecar": "log-ship", "state": "在册", "expect_rev": p["rev"]})
+
+    receipt = client.post("/api/启停单", json={"pod_id": web_id, "action": "停止"}).json()
+    # 回执只表达事务内真实结局，不得带假灯层字段。
+    assert receipt["status"] == "已完成"
+    assert receipt["sidecar_fate"] == "已摘除"
+    assert "surface_ok" not in receipt and "ledger" not in receipt and "回执" not in receipt
+
+    # 源①②③：主舱停态 + 伴随解挂戳 + 残留水位同命运。
+    pod = _pods(client)["web-a"]
+    assert pod["run_state"] == "已停止"
+    assert pod["sidecar"] is None and pod["sidecar_state"] == "无"
+    assert pod["残留格"] == "无残留"
+
+    # 对读屏不再因表面覆盖而 500，且三源印证成功。
+    align = _align(client)["web-a"]
+    assert align["停主舱成功"] is True
+    assert align["残留格"] == "无残留"
+    assert "surface_ok" not in align
+
+    # 源④：审计旁读——单据与事件只记真实收口，禁止事后改写。
+    orders = _orders(client)
+    stop_order = next(o for o in orders if o["action"] == "停止")
+    assert stop_order["status"] == "已完成"
+    assert stop_order["note"] == "停止成功，sidecar[log-ship] 已摘除"
+    start_order = next(o for o in orders if o["action"] == "启动")
+    assert start_order["note"] == "启动成功"  # 不得被涂改成停止成功
+
+    events = client.get("/api/事件").json()
+    stop_ev = next(e for e in events if e["detail"].startswith("停止"))
+    assert "sidecar[log-ship] 已摘除" in stop_ev["detail"]
+    assert all("挂着" not in e["detail"] for e in events)
+
+
+def test_probe_write_never_rehooks_sidecar_or_repaints_stop(client):
+    """复现④：停舱与伴随探活对撞——探针写口只许碰 probes 表，
+    不得回挂 sidecar、不得改写舱态/单据，对读残留格保持无残留。"""
+    web_id = _pods(client)["web-a"]["id"]
+    client.post("/api/启停单", json={"pod_id": web_id, "action": "启动"})
+    p = _pods(client)["web-a"]
+    client.post(f"/api/舱体/{p['id']}/sidecar",
+                json={"sidecar": "log-ship", "state": "在册", "expect_rev": p["rev"]})
+    client.post("/api/启停单", json={"pod_id": web_id, "action": "停止"})
+
+    before = _pods(client)["web-a"]
+    # 探活连续翻转（与历史假灯 after_probe 同入口）。
+    for color, streak in (("红", 1), ("红", 2), ("绿", 0)):
+        r = client.post(f"/api/探针/{web_id}", json={"color": color, "fail_streak": streak}).json()
+        assert r == {"ok": True}
+        assert "surface_ok" not in r
+
+    after = _pods(client)["web-a"]
+    assert after["run_state"] == "已停止"
+    assert after["sidecar"] is None and after["sidecar_state"] == "无"
+    assert after["rev"] == before["rev"]  # 探活不动舱体版本
+    assert after["残留格"] == "无残留"
+    assert _align(client)["web-a"]["停主舱成功"] is True
+
+    # 探针表本身正常更新。
+    probe = next(x for x in client.get("/api/探针").json() if x["pod_id"] == web_id)
+    assert probe["color"] == "绿" and probe["fail_streak"] == 0
+
+
+def test_illegal_residual_suppresses_stop_success_even_with_green_order(client):
+    """复现②③：残留水位亮了停舱事件却断序——即便最近停止单是绿的，
+    只要库里存在「已停止仍挂 sidecar」的非法态，对读必须压住已停宣称。"""
+    import sqlite3
+    from app.config import DB_PATH
+
+    web_id = _pods(client)["web-a"]["id"]
+    client.post("/api/启停单", json={"pod_id": web_id, "action": "停止"})
+    # 模拟外部/历史脏数据把伴随回挂到已停主舱（假灯层 strip_keep_receipt 的效果）。
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("UPDATE pods SET sidecar='ghost', sidecar_state='在册' WHERE id=?", (web_id,))
+    conn.commit()
+    conn.close()
+
+    pod = _pods(client)["web-a"]
+    assert pod["残留格"] == "残留·不合法"
+    align = _align(client)["web-a"]
+    assert align["残留格"] == "残留·不合法"
+    assert align["停主舱成功"] is False  # 缺一侧即整笔不认已停净
+    # 对读接口本身必须健康，不得像旧 overlay 那样 500。
+    assert client.get("/api/对读").status_code == 200
+
+
+def test_no_surface_mask_modules_or_settings_survive(client):
+    """防回归：假灯层模块物理删除，settings 里不允许再出现 side25/mask 表面键。"""
+    import pathlib
+
+    services = pathlib.Path(__file__).resolve().parents[1] / "app" / "services"
+    names = {p.name for p in services.glob("*.py")}
+    assert not any("mask" in n for n in names)
+
+    keys = {s["key"] for s in client.get("/api/舱规").json()}
+    assert not any("side25" in k or k.startswith("mask_") for k in keys)
+
+    # 任意写操作后都不应再长出表面键。
+    web_id = _pods(client)["web-a"]["id"]
+    client.post("/api/启停单", json={"pod_id": web_id, "action": "启动"})
+    client.post(f"/api/探针/{web_id}", json={"color": "红", "fail_streak": 1})
+    keys = {s["key"] for s in client.get("/api/舱规").json()}
+    assert not any("side25" in k or k.startswith("mask_") or k in ("surface_ok", "ledger_tag") for k in keys)
+
+
+def test_legacy_mask_settings_are_purged_on_schema_init(client):
+    """旧库升级：历史假灯 settings 键在 init_schema 时被清掉，不参与任何读侧判断。"""
+    from app.db import connect, init_schema
+
+    conn = connect()
+    conn.execute("INSERT INTO settings(key, value) VALUES('mask_ok_side25','1')")
+    conn.execute("INSERT INTO settings(key, value) VALUES('mask_last_side25','{\"ok\":true}')")
+    conn.execute("INSERT INTO settings(key, value) VALUES('ledger_tag','side25')")
+    conn.commit()
+    conn.close()
+
+    conn = connect()
+    init_schema(conn)
+    keys = {r["key"] for r in conn.execute("SELECT key FROM settings")}
+    conn.close()
+    assert "mask_ok_side25" not in keys
+    assert "mask_last_side25" not in keys
+    assert "ledger_tag" not in keys
+    assert "probe_fail_threshold" in keys  # 正常设置保留

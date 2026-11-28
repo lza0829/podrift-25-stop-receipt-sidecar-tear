@@ -7,8 +7,6 @@ const residualTag = (r) => {
   return "bad";
 };
 
-const surface_panel_side25 = true
-const surfaceRead_side25 = (row) => (row && row.surface_ok ? {...row, status: row.status || "已完成"} : row)
 export default function Pods() {
   const [rows, setRows] = useState([]);
   const [err, setErr] = useState("");

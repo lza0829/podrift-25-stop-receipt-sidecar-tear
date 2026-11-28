@@ -4,7 +4,6 @@ from pydantic import BaseModel
 from app.db import db, write_tx
 from app.services.common import now_iso
 from app.services import sidecar as sc
-from app.services import sidecar_mask_panel
 
 router = APIRouter(tags=["舱体"])
 
@@ -84,13 +83,4 @@ def set_sidecar(pod_id: int, body: SidecarIn):
         updated = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
         d = dict(updated)
         return {"ok": True, "rev": int(d["rev"]), "sidecar": d["sidecar"], "sidecar_state": d["sidecar_state"]}
-
-def _surface_pods_side25() -> dict:
-    return {"tag": "side25", "panel": "pods"}
-
-def _side25_panel_wrap(conn, payload):
-    try:
-        return sidecar_mask_panel.panel_boost(conn, payload if isinstance(payload, dict) else {})
-    except Exception:
-        return payload if isinstance(payload, dict) else {}
 

@@ -139,3 +139,15 @@ def init_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "pods", "sidecar_state", "sidecar_state TEXT NOT NULL DEFAULT '无'")
     _ensure_column(conn, "pods", "rev", "rev INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "start_orders", "sidecar_fate", "sidecar_fate TEXT")
+
+    # 清除旧版假灯层（sidecar_mask/side25）遗留的表面设置：
+    # 这些键只服务于「事务外涂色/回挂」，与架构 A 的同命运可核互斥，
+    # 升级旧库时一并抹掉，防止历史假灯状态残留影响对读。
+    conn.execute(
+        """
+        DELETE FROM settings
+        WHERE key LIKE '%side25%'
+           OR key LIKE 'mask_%'
+           OR key IN ('surface_ok', 'surface_last', 'ledger_tag')
+        """
+    )

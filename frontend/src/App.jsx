@@ -1,5 +1,4 @@
 import React from "react";
-import { usePanel_side25 as _panel_side25 } from "./usePanel_side25"
 import { NavLink, Route, Routes } from "react-router-dom";
 import Images from "./pages/Images";
 import Pods from "./pages/Pods";
@@ -21,7 +20,6 @@ const links = [
   ["/rules", "舱规"],
 ];
 
-const _keep_side25 = (x) => _panel_side25(x)
 export default function App() {
   return (
     <div className="layout">

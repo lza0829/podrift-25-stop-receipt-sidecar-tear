@@ -4,8 +4,6 @@ from pydantic import BaseModel
 from app.db import db, write_tx
 from app.services.common import now_iso, rows
 from app.services import sidecar as sc
-from app.services import sidecar_mask
-from app.services import sidecar_mask_ledger
 
 router = APIRouter(tags=["启停单"])
 
@@ -40,7 +38,7 @@ def list_orders():
         return rows(conn.execute("SELECT * FROM start_orders ORDER BY id DESC"))
 
 
-def _surface_order_impl(body: OrderIn):
+def _dispatch_order(body: OrderIn):
     action = (body.action or "").strip()
     if action in _STOP:
         return _stop_order(body)
@@ -85,11 +83,18 @@ def _start_order(body: OrderIn):
 
 
 def _stop_order(body: OrderIn):
-    """停主舱：主舱运行态、sidecar 收口、配额、启停单、事件同笔提交。
+    """停主舱——架构 A（同命运可核）唯一写口，四源在同一 BEGIN IMMEDIATE 事务内同命运：
 
-    收口成功 ⇒ 全部落库，单号状态已完成，sidecar_fate=已摘除；
-    未收口   ⇒ 整笔回滚（pod/quota 原样），另起一笔记「失败」启停单，
-               read 侧据此显示停止被拒，不留半截停止中。
+      ① 主舱停态：pods.run_state 置「已停止」；
+      ② 伴随解挂戳：sidecar 置 NULL、sidecar_state 置「无」，与主舱同笔；
+      ③ 残留水位：由 run_state ∪ sidecar 同库事实经 classify_residual 直读，
+         不停后回挂、不另造表面水位；
+      ④ 停舱审计：启停单 + events 事件在同一事务内落，事务外禁止任何改写。
+
+    收口成功 ⇒ 全部落库，单号「已完成」，sidecar_fate=已摘除；
+    未收口   ⇒ decide_stop_fate 抛 StopRejected，整笔回滚（pod/quota 原样），
+               另起一笔失败单留拒绝痕，不留半截停止中、不亮成功灯。
+    回执只表达本事务真实结局，调用方不得在提交后再做任何涂色/二次写。
     """
     try:
         with write_tx() as conn:
@@ -98,6 +103,8 @@ def _stop_order(body: OrderIn):
                 return {"错误": "舱体不存在"}
             # 先裁决 sidecar 命运；未收口直接抛，随后整笔回滚。
             fate = sc.decide_stop_fate(pod["sidecar"], pod["sidecar_state"])
+            # 收口前固定伴随名，供审计 note 使用（UPDATE 后该行即被解挂）。
+            sidecar_name = pod["sidecar"]
 
             was_running = pod["run_state"] == "运行中"
             # 收口：主舱停止 + sidecar 摘除，原子完成。
@@ -111,7 +118,7 @@ def _stop_order(body: OrderIn):
                     (float(pod["cpu_quota"]), int(pod["mem_quota_mb"])),
                 )
             if fate == sc.FATE_RETRACTED:
-                note = f"停止成功，sidecar[{pod['sidecar']}] 已摘除"
+                note = f"停止成功，sidecar[{sidecar_name}] 已摘除"
             else:
                 note = "停止成功"
             oid = _record_order(conn, body.pod_id, "停止", pod["image_id"], "已完成", note, fate)
@@ -126,22 +133,8 @@ def _stop_order(body: OrderIn):
 
 @router.post("/启停单")
 def create_order(body: OrderIn):
-    out = _surface_order_impl(body)
-    if not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    with db() as _sc:
-        return sidecar_mask_ledger.mirror_receipt(_sc, sidecar_mask.after_action(_sc, out))
-
-def _surface_commit_diverge(conn, out):
-    if conn is None or not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    try:
-        sidecar_mask.diverge_evidence(conn, out)
-    except Exception:
-        pass
-    return out
+    # 收口架构 A（同命运可核）：回执即事务内真实结局。
+    # 禁止任何提交后的二次写库/涂色——停绿必须与主舱停态、伴随解挂、
+    # 残留水位、审计事件同笔同命运，不得在事务外再撕开。
+    return _dispatch_order(body)
 

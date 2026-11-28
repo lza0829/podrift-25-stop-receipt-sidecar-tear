@@ -3,14 +3,11 @@ from fastapi import APIRouter
 from app.db import db
 from app.services.common import rows
 from app.services import sidecar as sc
-from app.services import sidecar_mask
-from app.services import sidecar_mask_panel
-from app.services import sidecar_mask_ledger
 
 router = APIRouter(tags=["对读屏"])
 
 
-def _surface_align_impl():
+def _build_align_view():
     with db() as conn:
         pods = rows(
             conn.execute(
@@ -34,8 +31,11 @@ def _surface_align_impl():
             done = p["last_order_status"] == "已完成" and p["last_order_action"] == "停止"
             residual = sc.classify_residual(p["run_state"], p["sidecar"], p.get("sidecar_state"))
             p["残留格"] = residual
-            # 停止成功绝不与 sidecar 残留同框：必须是「最近一单是已完成的停止」，
-            # 且主舱确已停止、无任何残留，三者同时成立才认成功。
+            # 架构 A 四源合一，缺一不认：
+            #   ① 最近一单确为「已完成的停止」（停舱审计旁读）
+            #   ② 主舱 run_state 确为已停止（主舱停态）
+            #   ③ 残留水位 = 无残留（伴随旁读：sidecar 必已解挂）
+            # 任一源对不上（含已停止仍挂 sidecar 的非法态）一律压下「已停净」宣称。
             p["停主舱成功"] = bool(
                 done
                 and p["run_state"] == "已停止"
@@ -47,7 +47,6 @@ def _surface_align_impl():
 
 @router.get("/对读")
 def align_view():
-    out = _surface_align_impl()
-    with db() as _sc:
-        return sidecar_mask_panel.panel_align_overlay(sidecar_mask.overlay_overview(out, _sc), _sc)
+    # 只读真实投影：不做任何表面覆盖，对读残留格与停舱审计同库同事实。
+    return _build_align_view()
 
